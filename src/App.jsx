@@ -1,9 +1,10 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
+import { fetchDashboard, fetchTrials, fetchPatients, fetchSecurityLogs, fetchRiskScores, fetchAlerts, fetchDataQuality, uploadProtocol, uploadPatient, simulateSecurity } from "./api";
 
 // ═══════════════════════════════════════════════════════════
 // MOCK DATA — Simulates backend responses for demo
 // ═══════════════════════════════════════════════════════════
-const MOCK_PROTOCOL = {
+const FALLBACK_PROTOCOL = {
   trial_name: "CARDIO-SHIELD Phase III — Novel ACE Inhibitor Study",
   phase: "Phase III",
   sponsor: "BioNexus Therapeutics Inc.",
@@ -37,7 +38,7 @@ const MOCK_PROTOCOL = {
   sample_size: 486
 };
 
-const MOCK_PATIENTS = [
+const FALLBACK_PATIENTS = [
   {
     id: "PT-1001", age: 58, gender: "M", visit: "Visit 2",
     vitals: { sbp: 138, dbp: 88, hr: 72, weight: 82 },
@@ -80,7 +81,7 @@ const MOCK_PATIENTS = [
   }
 ];
 
-const MOCK_SECURITY_LOGS = [
+const FALLBACK_SECURITY_LOGS = [
   { id: 1, user: "Dr_Patel_PI", role: "Principal Investigator", action: "Viewed patient record PT-1001", time: "09:14:22", records: 1, risk: "Low", ip: "192.168.1.10" },
   { id: 2, user: "Researcher_3", role: "Research Coordinator", action: "Bulk export — 200 records", time: "09:31:05", records: 200, risk: "High", ip: "10.0.0.45" },
   { id: 3, user: "Nurse_Williams", role: "Clinical Nurse", action: "Updated vitals PT-1003", time: "10:02:17", records: 1, risk: "Low", ip: "192.168.1.22" },
@@ -91,7 +92,7 @@ const MOCK_SECURITY_LOGS = [
   { id: 8, user: "Unknown_Session", role: "Unknown", action: "Failed authentication × 5", time: "14:30:00", records: 0, risk: "Critical", ip: "198.51.100.22" }
 ];
 
-const MOCK_INCONSISTENCIES = [
+const FALLBACK_INCONSISTENCIES = [
   { id: 1, patient: "PT-1003", field: "Body Weight", visit1: "Visit 1: 72 kg", visit2: "Visit 2: 150 kg", severity: "Critical", type: "Data Jump", status: "Open" },
   { id: 2, patient: "PT-1002", field: "Potassium", value: "5.2 mEq/L", normal: "3.5–5.0", severity: "Warning", type: "Abnormal Value", status: "Under Review" },
   { id: 3, patient: "PT-1001", field: "Visit Date", value: "V2 before V1", normal: "Sequential order", severity: "Critical", type: "Sequence Error", status: "Open" },
@@ -336,32 +337,64 @@ export default function ClinicalTrialAI() {
   const [protocolAnalysis, setProtocolAnalysis] = useState("");
   const [patientAnalysis, setPatientAnalysis] = useState("");
   const [selectedPatient, setSelectedPatient] = useState(null);
-  const [alertCount] = useState(MOCK_INCONSISTENCIES.filter(i => i.status === "Open").length);
-  const [securityAlerts] = useState(MOCK_SECURITY_LOGS.filter(l => l.risk === "High" || l.risk === "Critical").length);
+
+  // ── Live API state ──
+  const [apiProtocol, setApiProtocol] = useState(null);
+  const [apiPatients, setApiPatients] = useState([]);
+  const [apiSecurityLogs, setApiSecurityLogs] = useState([]);
+  const [apiRiskScores, setApiRiskScores] = useState([]);
+  const [apiAlerts, setApiAlerts] = useState([]);
+  const [apiDQIssues, setApiDQIssues] = useState([]);
+  const [apiDashboard, setApiDashboard] = useState(null);
+  const [backendUp, setBackendUp] = useState(false);
+
+  // Fallback: use mock data if backend is down
+  const protocol = apiProtocol || FALLBACK_PROTOCOL;
+  const patients = apiPatients.length > 0 ? apiPatients : FALLBACK_PATIENTS;
+  const securityLogs = apiSecurityLogs.length > 0 ? apiSecurityLogs : FALLBACK_SECURITY_LOGS;
+  const inconsistencies = apiDQIssues.length > 0 ? apiDQIssues : FALLBACK_INCONSISTENCIES;
+  const alertCount = backendUp ? (apiAlerts.filter(a => a.status === "Open").length || 0) : inconsistencies.filter(i => i.status === "Open").length;
+  const securityAlertCount = backendUp ? (apiSecurityLogs.filter(l => l.risk_level === "High" || l.risk_level === "Critical").length || 0) : securityLogs.filter(l => l.risk === "High" || l.risk === "Critical").length;
+
+  const loadAll = useCallback(async () => {
+    try {
+      const [dashRes, trialsRes, patsRes, logsRes, riskRes, alertsRes, dqRes] = await Promise.all([
+        fetchDashboard(), fetchTrials(), fetchPatients(), fetchSecurityLogs(), fetchRiskScores(), fetchAlerts(), fetchDataQuality()
+      ]);
+      setBackendUp(true);
+      setApiDashboard(dashRes);
+      if (trialsRes.trials?.length > 0) setApiProtocol(trialsRes.trials[0]);
+      if (patsRes.patients) setApiPatients(patsRes.patients.map(p => ({ id: p.patient_id, age: p.age, gender: p.gender, visit: p.current_visit, vitals: p.structured_data?.vitals || {}, labs: p.structured_data?.labs || {}, redacted: p.phi_types || [], status: "Active", risk: p.risk_level, flags: p.flags || [] })));
+      if (logsRes.logs) setApiSecurityLogs(logsRes.logs.map(l => ({ id: l.id, user: l.user, role: l.role, action: l.action, time: l.timestamp?.split("T")[1]?.slice(0,8) || "", records: l.records_accessed, risk: l.risk_level, ip: l.ip_address, anomaly_score: l.anomaly_score })));
+      if (riskRes.risk_scores) setApiRiskScores(riskRes.risk_scores);
+      if (alertsRes.alerts) setApiAlerts(alertsRes.alerts);
+      if (dqRes.issues) setApiDQIssues(dqRes.issues.map(i => ({ id: i.id, patient: i.patient_id, field: i.field, severity: i.severity, type: i.issue_type, status: i.status, value: i.description, normal: "", visit1: "", visit2: "" })));
+    } catch { setBackendUp(false); }
+  }, []);
+
+  useEffect(() => { loadAll(); }, [loadAll]);
 
   const processProtocol = async (file) => {
     setProcessingProtocol(true);
     try {
-      await callClaude(
-        "You are a clinical trial protocol analysis AI. Analyze protocol data and provide a concise 3-sentence summary covering: trial phase, key eligibility, and primary endpoint. Be clinical and precise.",
-        `Analyze this clinical trial protocol: ${JSON.stringify(MOCK_PROTOCOL)}`,
-        setProtocolAnalysis
-      );
-      setProtocolProcessed(true);
-    } catch {}
+      const res = await uploadProtocol(file);
+      if (res.trial) { setApiProtocol(res.trial); setProtocolProcessed(true); setProtocolAnalysis(`Protocol "${res.trial.name}" (${res.trial.phase}) parsed successfully. ${res.trial.inclusion_criteria?.length || 0} inclusion and ${res.trial.exclusion_criteria?.length || 0} exclusion criteria extracted. Primary endpoint: ${res.trial.primary_endpoint || "N/A"}.`); loadAll(); }
+      else { setProtocolAnalysis("Upload succeeded but no structured data was returned."); setProtocolProcessed(true); }
+    } catch (e) {
+      setProtocolAnalysis("⚠️ Backend error — check if server is running on port 8000.");
+    }
     setProcessingProtocol(false);
   };
 
   const processPatient = async (file) => {
     setProcessingPatient(true);
     try {
-      await callClaude(
-        "You are a clinical trial data quality AI. Review patient data and provide a 3-sentence summary of data quality, PHI redaction status, and key flags. Be concise.",
-        `Review these patient records: ${JSON.stringify(MOCK_PATIENTS)}`,
-        setPatientAnalysis
-      );
-      setPatientDataProcessed(true);
-    } catch {}
+      const res = await uploadPatient(file, apiProtocol?.id);
+      if (res.patient) { setPatientDataProcessed(true); setPatientAnalysis(`Patient ${res.patient_id} processed. PHI types detected: ${(res.phi_types_detected || []).join(", ") || "none"}. Risk level: ${res.risk_level}. ${res.data_quality_issues} quality issues found.`); loadAll(); }
+      else { setPatientAnalysis("Upload succeeded."); setPatientDataProcessed(true); }
+    } catch (e) {
+      setPatientAnalysis("⚠️ Backend error — check if server is running on port 8000.");
+    }
     setProcessingPatient(false);
   };
 
@@ -414,8 +447,8 @@ export default function ClinicalTrialAI() {
               }}>
               <span style={{ fontSize: 15 }}>{item.icon}</span>
               {item.label}
-              {item.id === "security" && securityAlerts > 0 && (
-                <span style={{ marginLeft: "auto", background: "#ef4444", color: "#fff", borderRadius: 99, fontSize: 10, padding: "2px 6px", fontWeight: 700 }}>{securityAlerts}</span>
+              {item.id === "security" && securityAlertCount > 0 && (
+                <span style={{ marginLeft: "auto", background: "#ef4444", color: "#fff", borderRadius: 99, fontSize: 10, padding: "2px 6px", fontWeight: 700 }}>{securityAlertCount}</span>
               )}
               {item.id === "quality" && alertCount > 0 && (
                 <span style={{ marginLeft: "auto", background: "#f59e0b", color: "#fff", borderRadius: 99, fontSize: 10, padding: "2px 6px", fontWeight: 700 }}>{alertCount}</span>
@@ -445,9 +478,9 @@ export default function ClinicalTrialAI() {
             <div style={{ fontSize: 12, color: "#94a3b8", marginTop: 2 }}>CARDIO-SHIELD Phase III · {new Date().toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" })}</div>
           </div>
           <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-            {(alertCount + securityAlerts) > 0 && (
+            {(alertCount + securityAlertCount) > 0 && (
               <div style={{ background: "#fef2f2", border: "1px solid #fecaca", borderRadius: 10, padding: "6px 14px", fontSize: 12, color: "#dc2626", fontWeight: 600 }}>
-                ⚠ {alertCount + securityAlerts} Alerts
+                ⚠ {alertCount + securityAlertCount} Alerts
               </div>
             )}
             <div style={{ width: 36, height: 36, borderRadius: "50%", background: "linear-gradient(135deg, #2563eb, #7c3aed)", display: "flex", alignItems: "center", justifyContent: "center", color: "#fff", fontSize: 14, fontWeight: 700 }}>PI</div>
@@ -465,7 +498,7 @@ export default function ClinicalTrialAI() {
                 <MetricCard label="Total Participants" value="486" sub="Target enrollment" color="#2563eb" icon="👥" />
                 <MetricCard label="Enrolled" value="312" sub="64.2% of target" color="#22c55e" icon="✓" />
                 <MetricCard label="Active Trials" value="3" sub="1 Phase III, 2 Phase II" color="#7c3aed" icon="⊕" />
-                <MetricCard label="Open Alerts" value={alertCount + securityAlerts} sub="Requires action" color="#ef4444" icon="⚠" />
+                <MetricCard label="Open Alerts" value={alertCount + securityAlertCount} sub="Requires action" color="#ef4444" icon="⚠" />
               </div>
 
               {/* Protocol summary card */}
@@ -474,15 +507,15 @@ export default function ClinicalTrialAI() {
                   <h2 style={{ fontSize: 15, fontWeight: 700, color: "#0f172a", margin: "0 0 16px" }}>Active Protocol</h2>
                   <div style={{ display: "flex", gap: 10, marginBottom: 12 }}>
                     <Badge text="Active" type="Active" />
-                    <Badge text={MOCK_PROTOCOL.phase} type="Medium" />
+                    <Badge text={protocol.phase} type="Medium" />
                   </div>
-                  <div style={{ fontSize: 14, fontWeight: 600, color: "#1e293b", marginBottom: 4 }}>{MOCK_PROTOCOL.trial_name}</div>
-                  <div style={{ fontSize: 12, color: "#64748b", marginBottom: 14 }}>{MOCK_PROTOCOL.indication}</div>
+                  <div style={{ fontSize: 14, fontWeight: 600, color: "#1e293b", marginBottom: 4 }}>{protocol.trial_name || protocol.name}</div>
+                  <div style={{ fontSize: 12, color: "#64748b", marginBottom: 14 }}>{protocol.indication}</div>
                   {[
-                    ["Protocol ID", MOCK_PROTOCOL.protocol_id],
-                    ["Sponsor", MOCK_PROTOCOL.sponsor],
-                    ["Sample Size", MOCK_PROTOCOL.sample_size + " participants"],
-                    ["Primary Endpoint", MOCK_PROTOCOL.primary_endpoint]
+                    ["Protocol ID", protocol.protocol_id],
+                    ["Sponsor", protocol.sponsor],
+                    ["Sample Size", protocol.sample_size + " participants"],
+                    ["Primary Endpoint", protocol.primary_endpoint]
                   ].map(([k, v]) => (
                     <div key={k} style={{ display: "flex", justifyContent: "space-between", padding: "6px 0", borderBottom: "1px solid #f8fafc", fontSize: 12 }}>
                       <span style={{ color: "#94a3b8" }}>{k}</span>
@@ -523,7 +556,7 @@ export default function ClinicalTrialAI() {
               <div style={{ background: "#fff", borderRadius: 16, border: "1px solid #e2e8f0", padding: 22, boxShadow: "0 1px 4px rgba(0,0,0,0.05)", marginBottom: 24 }}>
                 <h2 style={{ fontSize: 15, fontWeight: 700, color: "#0f172a", margin: "0 0 16px" }}>Recent Alerts</h2>
                 <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                  {MOCK_SECURITY_LOGS.filter(l => l.risk !== "Low").slice(0, 3).map(log => (
+                  {securityLogs.filter(l => l.risk !== "Low").slice(0, 3).map(log => (
                     <div key={log.id} style={{ display: "flex", alignItems: "center", gap: 12, padding: "10px 14px", background: "#fef2f2", borderRadius: 10, border: "1px solid #fecaca" }}>
                       <span style={{ fontSize: 16 }}>🔐</span>
                       <div style={{ flex: 1 }}>
@@ -533,7 +566,7 @@ export default function ClinicalTrialAI() {
                       <Badge text={log.risk} />
                     </div>
                   ))}
-                  {MOCK_INCONSISTENCIES.filter(i => i.severity === "Critical").map(inc => (
+                  {inconsistencies.filter(i => i.severity === "Critical").map(inc => (
                     <div key={inc.id} style={{ display: "flex", alignItems: "center", gap: 12, padding: "10px 14px", background: "#fffbeb", borderRadius: 10, border: "1px solid #fde68a" }}>
                       <span style={{ fontSize: 16 }}>🔬</span>
                       <div style={{ flex: 1 }}>
@@ -548,7 +581,7 @@ export default function ClinicalTrialAI() {
 
               {/* AI Overview Assistant */}
               <AIChat
-                context={{ protocol: MOCK_PROTOCOL, patients: MOCK_PATIENTS, alerts: MOCK_INCONSISTENCIES }}
+                context={{ protocol: protocol, patients: patients, alerts: inconsistencies }}
                 systemPrompt="You are an AI assistant for the CARDIO-SHIELD Phase III clinical trial. Answer questions about trial status, patient data, alerts, and protocol. Be concise and clinically accurate."
                 placeholder="Ask me about trial status, patient data quality, or protocol compliance..."
               />
@@ -596,14 +629,14 @@ export default function ClinicalTrialAI() {
                   <h2 style={{ fontSize: 15, fontWeight: 700, color: "#0f172a", margin: "0 0 16px" }}>Extracted Protocol JSON</h2>
                   <pre style={{ background: "#0f172a", color: "#4ade80", borderRadius: 10, padding: 16, fontSize: 11, overflow: "auto", maxHeight: 280, lineHeight: 1.6 }}>
 {JSON.stringify({
-  trial_name: MOCK_PROTOCOL.trial_name,
-  phase: MOCK_PROTOCOL.phase,
-  protocol_id: MOCK_PROTOCOL.protocol_id,
-  sample_size: MOCK_PROTOCOL.sample_size,
-  inclusion_criteria: MOCK_PROTOCOL.inclusion_criteria.slice(0, 3).concat(["..."]),
-  exclusion_criteria: MOCK_PROTOCOL.exclusion_criteria.slice(0, 3).concat(["..."]),
-  required_tests: MOCK_PROTOCOL.required_tests,
-  primary_endpoint: MOCK_PROTOCOL.primary_endpoint
+  trial_name: protocol.trial_name || protocol.name,
+  phase: protocol.phase,
+  protocol_id: protocol.protocol_id,
+  sample_size: protocol.sample_size,
+  inclusion_criteria: protocol.inclusion_criteria.slice(0, 3).concat(["..."]),
+  exclusion_criteria: protocol.exclusion_criteria.slice(0, 3).concat(["..."]),
+  required_tests: protocol.required_tests,
+  primary_endpoint: protocol.primary_endpoint
 }, null, 2)}
                   </pre>
                 </div>
@@ -615,7 +648,7 @@ export default function ClinicalTrialAI() {
                     <div style={{ fontSize: 12, fontWeight: 700, color: "#16a34a", marginBottom: 8, display: "flex", alignItems: "center", gap: 6 }}>
                       <span style={{ background: "#dcfce7", border: "1px solid #86efac", borderRadius: 6, padding: "2px 8px" }}>✓ INCLUSION</span>
                     </div>
-                    {MOCK_PROTOCOL.inclusion_criteria.map((c, i) => (
+                    {protocol.inclusion_criteria.map((c, i) => (
                       <div key={i} style={{ display: "flex", gap: 8, marginBottom: 5, fontSize: 12, color: "#374151" }}>
                         <span style={{ color: "#22c55e", flexShrink: 0 }}>▸</span>{c}
                       </div>
@@ -625,7 +658,7 @@ export default function ClinicalTrialAI() {
                     <div style={{ fontSize: 12, fontWeight: 700, color: "#dc2626", marginBottom: 8 }}>
                       <span style={{ background: "#fee2e2", border: "1px solid #fca5a5", borderRadius: 6, padding: "2px 8px" }}>✕ EXCLUSION</span>
                     </div>
-                    {MOCK_PROTOCOL.exclusion_criteria.map((c, i) => (
+                    {protocol.exclusion_criteria.map((c, i) => (
                       <div key={i} style={{ display: "flex", gap: 8, marginBottom: 5, fontSize: 12, color: "#374151" }}>
                         <span style={{ color: "#ef4444", flexShrink: 0 }}>▸</span>{c}
                       </div>
@@ -638,12 +671,12 @@ export default function ClinicalTrialAI() {
               <div style={{ background: "#fff", borderRadius: 16, border: "1px solid #e2e8f0", padding: 22, marginBottom: 20 }}>
                 <h2 style={{ fontSize: 15, fontWeight: 700, color: "#0f172a", margin: "0 0 16px" }}>Visit Schedule</h2>
                 <div style={{ display: "flex", gap: 0, overflowX: "auto", paddingBottom: 8 }}>
-                  {MOCK_PROTOCOL.visit_schedule.map((v, i) => (
+                  {protocol.visit_schedule.map((v, i) => (
                     <div key={i} style={{ display: "flex", flexDirection: "column", alignItems: "center", flex: 1, minWidth: 110 }}>
-                      <div style={{ width: 36, height: 36, borderRadius: "50%", background: i === 0 ? "#1e40af" : i === MOCK_PROTOCOL.visit_schedule.length - 1 ? "#7c3aed" : "#3b82f6", display: "flex", alignItems: "center", justifyContent: "center", color: "#fff", fontSize: 12, fontWeight: 700, zIndex: 1 }}>
+                      <div style={{ width: 36, height: 36, borderRadius: "50%", background: i === 0 ? "#1e40af" : i === protocol.visit_schedule.length - 1 ? "#7c3aed" : "#3b82f6", display: "flex", alignItems: "center", justifyContent: "center", color: "#fff", fontSize: 12, fontWeight: 700, zIndex: 1 }}>
                         {i === 0 ? "S" : `V${i}`}
                       </div>
-                      {i < MOCK_PROTOCOL.visit_schedule.length - 1 && (
+                      {i < protocol.visit_schedule.length - 1 && (
                         <div style={{ position: "absolute", width: "calc(100% - 36px)", height: 2, background: "#e2e8f0", marginTop: 17, marginLeft: 36 }}></div>
                       )}
                       <div style={{ marginTop: 8, fontSize: 11, fontWeight: 600, color: "#334155", textAlign: "center" }}>{v.visit}</div>
@@ -652,7 +685,7 @@ export default function ClinicalTrialAI() {
                   ))}
                 </div>
                 <div style={{ marginTop: 16, display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 10 }}>
-                  {MOCK_PROTOCOL.visit_schedule.slice(0, 6).map((v, i) => (
+                  {protocol.visit_schedule.slice(0, 6).map((v, i) => (
                     <div key={i} style={{ background: "#f8fafc", borderRadius: 10, padding: "10px 12px", border: "1px solid #e2e8f0" }}>
                       <div style={{ fontSize: 12, fontWeight: 600, color: "#334155", marginBottom: 4 }}>{v.visit}</div>
                       {v.procedures.map((p, j) => (
@@ -664,7 +697,7 @@ export default function ClinicalTrialAI() {
               </div>
 
               <AIChat
-                context={MOCK_PROTOCOL}
+                context={protocol}
                 systemPrompt="You are a clinical trial protocol expert. Answer specific questions about this protocol's eligibility criteria, visit schedule, procedures, endpoints, and compliance. Be precise and reference specific protocol details."
                 placeholder="Ask about eligibility criteria, visit schedule, endpoints, or required tests..."
               />
@@ -717,7 +750,7 @@ export default function ClinicalTrialAI() {
                       </tr>
                     </thead>
                     <tbody>
-                      {MOCK_PATIENTS.map((p, i) => (
+                      {patients.map((p, i) => (
                         <tr key={p.id}
                           onClick={() => setSelectedPatient(selectedPatient?.id === p.id ? null : p)}
                           style={{ cursor: "pointer", background: selectedPatient?.id === p.id ? "#eff6ff" : i % 2 === 0 ? "#fff" : "#f8fafc", transition: "background 0.1s" }}>
@@ -800,7 +833,7 @@ export default function ClinicalTrialAI() {
               )}
 
               <AIChat
-                context={{ patients: MOCK_PATIENTS }}
+                context={{ patients: patients }}
                 systemPrompt="You are a clinical trial data management AI. Analyze patient records, flag anomalies, assess protocol compliance, and answer questions about individual patient data, PHI status, and data quality. Be clinical and precise."
                 placeholder="Ask about patient data quality, specific records, or PHI redaction status..."
               />
@@ -811,14 +844,14 @@ export default function ClinicalTrialAI() {
           {page === "security" && (
             <div>
               <div style={{ display: "flex", gap: 16, marginBottom: 24, flexWrap: "wrap" }}>
-                <MetricCard label="Total Events" value={MOCK_SECURITY_LOGS.length} sub="Last 24 hours" color="#64748b" icon="📋" />
-                <MetricCard label="High Risk" value={MOCK_SECURITY_LOGS.filter(l => l.risk === "High").length} sub="Requires investigation" color="#f59e0b" icon="⚠" />
-                <MetricCard label="Critical" value={MOCK_SECURITY_LOGS.filter(l => l.risk === "Critical").length} sub="Immediate action" color="#ef4444" icon="🚨" />
+                <MetricCard label="Total Events" value={securityLogs.length} sub="Last 24 hours" color="#64748b" icon="📋" />
+                <MetricCard label="High Risk" value={securityLogs.filter(l => l.risk === "High").length} sub="Requires investigation" color="#f59e0b" icon="⚠" />
+                <MetricCard label="Critical" value={securityLogs.filter(l => l.risk === "Critical").length} sub="Immediate action" color="#ef4444" icon="🚨" />
                 <MetricCard label="Anomaly Score" value="87" sub="Isolation Forest result" color="#7c3aed" icon="🤖" />
               </div>
 
               {/* Critical Alert Banner */}
-              {MOCK_SECURITY_LOGS.filter(l => l.risk === "Critical").map(log => (
+              {securityLogs.filter(l => l.risk === "Critical").map(log => (
                 <div key={log.id} style={{ background: "#7f1d1d", borderRadius: 14, padding: "16px 20px", marginBottom: 20, display: "flex", alignItems: "center", gap: 14 }}>
                   <div style={{ fontSize: 24 }}>🚨</div>
                   <div style={{ flex: 1 }}>
@@ -843,7 +876,7 @@ export default function ClinicalTrialAI() {
                         </tr>
                       </thead>
                       <tbody>
-                        {MOCK_SECURITY_LOGS.map((log, i) => (
+                        {securityLogs.map((log, i) => (
                           <tr key={log.id} style={{ background: log.risk === "Critical" ? "#fef2f2" : log.risk === "High" ? "#fffbeb" : i % 2 === 0 ? "#fff" : "#f8fafc" }}>
                             <td style={{ padding: "9px 12px", fontWeight: 600, color: "#334155" }}>{log.user}</td>
                             <td style={{ padding: "9px 12px", color: "#64748b" }}>{log.role}</td>
@@ -892,7 +925,7 @@ export default function ClinicalTrialAI() {
               </div>
 
               <AIChat
-                context={{ logs: MOCK_SECURITY_LOGS }}
+                context={{ logs: securityLogs }}
                 systemPrompt="You are a clinical trial security AI analyst. Analyze access logs, detect suspicious patterns, and provide recommendations for addressing security concerns. Be specific about risks and remediation steps."
                 placeholder="Ask about specific security events, risk assessment, or remediation recommendations..."
               />
@@ -904,8 +937,8 @@ export default function ClinicalTrialAI() {
             <div>
               <div style={{ display: "flex", gap: 16, marginBottom: 24, flexWrap: "wrap" }}>
                 <MetricCard label="Total Checks" value="142" sub="Across 5 patients" color="#2563eb" icon="🔬" />
-                <MetricCard label="Open Issues" value={MOCK_INCONSISTENCIES.filter(i => i.status === "Open").length} sub="Require resolution" color="#ef4444" icon="⚠" />
-                <MetricCard label="Warnings" value={MOCK_INCONSISTENCIES.filter(i => i.severity === "Warning").length} sub="Under review" color="#f59e0b" icon="⚡" />
+                <MetricCard label="Open Issues" value={inconsistencies.filter(i => i.status === "Open").length} sub="Require resolution" color="#ef4444" icon="⚠" />
+                <MetricCard label="Warnings" value={inconsistencies.filter(i => i.severity === "Warning").length} sub="Under review" color="#f59e0b" icon="⚡" />
                 <MetricCard label="Data Completeness" value="94%" sub="Protocol compliance" color="#22c55e" icon="✓" />
               </div>
 
@@ -913,7 +946,7 @@ export default function ClinicalTrialAI() {
               <div style={{ background: "#fff", borderRadius: 16, border: "1px solid #e2e8f0", padding: 22, marginBottom: 20 }}>
                 <h2 style={{ fontSize: 15, fontWeight: 700, color: "#0f172a", margin: "0 0 16px" }}>Data Inconsistencies Detected</h2>
                 <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                  {MOCK_INCONSISTENCIES.map(inc => (
+                  {inconsistencies.map(inc => (
                     <div key={inc.id} style={{
                       border: `1px solid ${inc.severity === "Critical" ? "#fca5a5" : inc.severity === "Warning" ? "#fde68a" : "#bae6fd"}`,
                       borderLeft: `4px solid ${inc.severity === "Critical" ? "#ef4444" : inc.severity === "Warning" ? "#f59e0b" : "#0ea5e9"}`,
@@ -962,7 +995,7 @@ export default function ClinicalTrialAI() {
                       </tr>
                     </thead>
                     <tbody>
-                      {MOCK_PATIENTS.map(p => {
+                      {patients.map(p => {
                         const vals = [100, 100, 100, p.id === "PT-1005" ? 0 : 100, p.id === "PT-1004" ? 0 : 100, 100, p.id === "PT-1001" ? 0 : 100, 100];
                         return (
                           <tr key={p.id}>
@@ -1013,7 +1046,7 @@ export default function ClinicalTrialAI() {
               </div>
 
               <AIChat
-                context={{ inconsistencies: MOCK_INCONSISTENCIES, patients: MOCK_PATIENTS }}
+                context={{ inconsistencies: inconsistencies, patients: patients }}
                 systemPrompt="You are a clinical trial data quality AI. Analyze data inconsistencies, explain why they are problematic, suggest corrective actions, and assess impact on trial integrity. Be specific and actionable."
                 placeholder="Ask about specific data issues, validation failures, or data quality remediation..."
               />
@@ -1139,7 +1172,7 @@ export default function ClinicalTrialAI() {
               </div>
 
               <AIChat
-                context={{ protocol: MOCK_PROTOCOL, patients: MOCK_PATIENTS }}
+                context={{ protocol: protocol, patients: patients }}
                 systemPrompt="You are a clinical trial operations AI. Provide insights on trial progress, enrollment trends, visit completion patterns, and operational recommendations to improve trial efficiency and data quality."
                 placeholder="Ask about enrollment trends, site performance, or trial completion forecasts..."
               />
