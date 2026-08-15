@@ -1,6 +1,6 @@
 # Clinical Trial AI
 
-A Vite + React demo for clinical trial operations. The app presents a mock sponsor dashboard with protocol review, patient data quality checks, security monitoring, trial progress tracking, and an AI assistant powered by Anthropic streaming responses.
+A Vite + React demo for clinical trial operations. The app presenting a mock sponsor dashboard with protocol review, patient data quality checks, security monitoring, trial progress tracking, and an AI assistant powered by Anthropic streaming responses.
 
 ## What It Does
 
